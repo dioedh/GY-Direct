@@ -34,3 +34,12 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
 - 本仓库为**私有自用备份**，不对外分发、不提供下载、不提供代装。
 - 核心库版权归 SnishaperTeam，遵循 AGPL-3.0；本仓库整体按 AGPL-3.0 处理。
 - 作者：Delete&
+
+## 模块包
+
+`dist/` 目录存放可直接刷入的模块 zip，与源码同版本号。当前最新：`google-changxing-v0.1.35.zip`。
+
+SHA-256：
+```
+a18d764c85d5fc39b288ec62ad02828ffa6e8ac5e10c7cfc00604f38eba3fce0
+```
