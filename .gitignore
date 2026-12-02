@@ -3,9 +3,9 @@ mod/bin/
 *.zip
 *.apk
 
-# 运行数据
-log/
-run/
+# 运行数据（仅模块自身目录，勿影响依赖库）
+/mod/log/
+/mod/run/
 config.local.json
 
 # 依赖缓存
