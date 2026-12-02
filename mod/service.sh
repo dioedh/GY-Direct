@@ -33,12 +33,19 @@ if [ -f "$LOG/supervisor.log" ] && [ "$(stat -c %s "$LOG/supervisor.log" 2>/dev/
   mv -f "$LOG/supervisor.log.tmp" "$LOG/supervisor.log"
 fi
 
-# 已有实例先清掉，避免重复接管
+# 已有实例先清掉，避免重复接管；pid 文件一律删掉，留着会让状态判定误以为进程还活着
 if [ -f "$DATA/run/gsnishaper.pid" ]; then
   old=$(cat "$DATA/run/gsnishaper.pid" 2>/dev/null)
   [ -n "$old" ] && kill "$old" 2>/dev/null
   sleep 1
+  rm -f "$DATA/run/gsnishaper.pid"
 fi
+
+# 关键：进入看门狗前清掉停止标记。
+# 本脚本既被 Magisk 开机自启调用，也被 ctl.sh start 调用；此前只有 ctl.sh 会删标记，
+# 于是「点过停止 → 重启手机」会读到残留 stopped 直接退出，模块永久不自启。
+# 运行中的看门狗不会被重入（上方单实例守卫已拦截），所以这里删标记不会把刚停掉的进程拉回来。
+rm -f "$DATA/run/stopped"
 
 # 看门狗：异常退出自动拉起；60 秒内连续失败 10 次则停手，避免耗电死循环
 # 必须在前台循环写 pid：放进 ( ) & 子 shell 时 $$ 还是父 pid，守卫会失灵。

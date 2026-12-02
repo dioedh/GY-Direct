@@ -34,6 +34,7 @@ type resolver struct {
 	pool    *ipPool
 	up      *dialer
 	dohFrag FragConfig
+	disk    *connCache
 	logf    func(string, ...any)
 }
 
@@ -71,48 +72,71 @@ func (r *resolver) getClient(node DoHNode) *http.Client {
 	return c
 }
 
-// exchange 走一轮多节点 DoH，返回任一成功响应。
+// exchange 并行问所有 DoH 节点，谁先返回有效答案就用谁。
+// 串行逐个试时，排在前面的黑洞节点会吃掉整个超时（实测单次解析近 5 秒），
+// 这是首屏慢的最大来源。并行后总耗时接近最快节点的 RTT。
 func (r *resolver) exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, string, error) {
 	wire, err := m.Pack()
 	if err != nil {
 		return nil, "", err
 	}
 	nodes := r.cfg.DoH
-	n := len(nodes)
-	var lastErr error
-	for i := 0; i < n; i++ {
-		idx := (r.lastOK + i) % n
-		node := nodes[idx]
+	type res struct {
+		msg  *dns.Msg
+		node string
+		err  error
+	}
+	ch := make(chan res, len(nodes)+1)
+	sent := 0
+	for _, node := range nodes {
 		if node.URL == "" || node.IP == "" {
 			continue
 		}
-		req, err := http.NewRequestWithContext(ctx, "POST", node.URL, bytes.NewReader(wire))
-		if err != nil {
-			continue
+		sent++
+		go func(node DoHNode) {
+			req, err := http.NewRequestWithContext(ctx, "POST", node.URL, bytes.NewReader(wire))
+			if err != nil {
+				ch <- res{err: err}
+				return
+			}
+			req.Header.Set("Content-Type", "application/dns-message")
+			req.Header.Set("Accept", "application/dns-message")
+			req.Host = node.SNI
+			resp, err := r.getClient(node).Do(req)
+			if err != nil {
+				ch <- res{err: err}
+				return
+			}
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			resp.Body.Close()
+			if err != nil || resp.StatusCode != 200 {
+				ch <- res{err: fmt.Errorf("%s status=%d err=%v", node.Name, resp.StatusCode, err)}
+				return
+			}
+			out := new(dns.Msg)
+			if err := out.Unpack(body); err != nil {
+				ch <- res{err: err}
+				return
+			}
+			ch <- res{msg: out, node: node.Name}
+		}(node)
+	}
+	var lastErr error
+	for i := 0; i < sent; i++ {
+		select {
+		case v := <-ch:
+			if v.msg != nil {
+				return v.msg, v.node, nil
+			}
+			if v.err != nil {
+				lastErr = v.err
+			}
+		case <-ctx.Done():
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			return nil, "", lastErr
 		}
-		req.Header.Set("Content-Type", "application/dns-message")
-		req.Header.Set("Accept", "application/dns-message")
-		req.Host = node.SNI
-		resp, err := r.getClient(node).Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		resp.Body.Close()
-		if err != nil || resp.StatusCode != 200 {
-			lastErr = fmt.Errorf("%s status=%d err=%v", node.Name, resp.StatusCode, err)
-			continue
-		}
-		out := new(dns.Msg)
-		if err := out.Unpack(body); err != nil {
-			lastErr = err
-			continue
-		}
-		r.mu.Lock()
-		r.lastOK = idx
-		r.mu.Unlock()
-		return out, node.Name, nil
 	}
 	return nil, "", lastErr
 }
@@ -122,12 +146,35 @@ func (r *resolver) ResolveA(ctx context.Context, name string) ([]string, error) 
 	name = strings.TrimSuffix(strings.ToLower(name), ".")
 	now := time.Now()
 	r.mu.Lock()
-	if e, ok := r.cache[name]; ok && now.Before(e.exp) {
-		ips := append([]string(nil), e.ips...)
-		r.mu.Unlock()
-		return ips, nil
+	if e, ok := r.cache[name]; ok {
+		if now.Before(e.exp) {
+			ips := append([]string(nil), e.ips...)
+			r.mu.Unlock()
+			return ips, nil
+		}
+		// 刚过期：先把旧地址交出去，后台刷新，避免「到期那一刻正好慢一次」。
+		if len(e.ips) > 0 && now.Sub(e.exp) < 15*time.Minute {
+			ips := append([]string(nil), e.ips...)
+			r.mu.Unlock()
+			r.st.inc(&r.st.DNSCacheHit)
+			r.warm(name)
+			return ips, nil
+		}
 	}
 	r.mu.Unlock()
+
+	// 磁盘缓存：上次按该域名 SNI 验过的地址，重启后直接复用，
+	// 同时后台复核一次，只有复核失败才会被替换。
+	if r.disk != nil {
+		if ips, ok := r.disk.Get(name); ok {
+			r.mu.Lock()
+			r.cache[name] = cacheEnt{ips: ips, exp: now.Add(10 * time.Minute)}
+			r.mu.Unlock()
+			r.st.inc(&r.st.DNSCacheHit)
+			r.warm(name)
+			return ips, nil
+		}
+	}
 
 	// 先按「该域名自己的 SNI」解析验证。以前这里直接把 pool.Top(4) 发给
 	// 所有域名，导致 YouTube 拿到 google 搜索验过的 IP、换成 youtube SNI
@@ -191,15 +238,62 @@ func (r *resolver) refine(name string, budget time.Duration) ([]string, error) {
 			}
 		}
 	}
+	// 上次握手成功过的出口放最前面，验证阶段通常第一个就通过。
+	if r.disk != nil {
+		// 本域胜出出口优先；同父域（如 mail.google.com 与 www.google.com）
+		// 的胜出出口作为次选，谷歌同集群 IP 常常通用，能省掉一整轮扫描。
+		head := make([]string, 0, 2)
+		if s := r.disk.GetStraw(name); s != "" {
+			head = append(head, s)
+		}
+		if pd := parentDomain(name); pd != name {
+			if s := r.disk.GetStraw(pd); s != "" {
+				dup := false
+				for _, h := range head {
+					if h == s {
+						dup = true
+					}
+				}
+				if !dup {
+					head = append(head, s)
+				}
+			}
+		}
+		dohIPs = append(head, dohIPs...)
+	}
 	// 谷歌封锁是「IP + SNI」双维度：只有用该域名自己的 SNI 验过的 IP 才可靠。
 	if r.pool != nil {
 		if len(dohIPs) > 0 {
-			if ip, ok := r.pool.VerifyFirst(dohIPs, 2, name); ok {
-				r.store(name, []string{ip})
-				return []string{ip}, nil
+			if ip, ok := r.pool.VerifyFirstWithin(dohIPs, 4, name, 900*time.Millisecond); ok {
+				// 只下发一个地址是可靠性缺陷：客户端一旦拿到被重置的那个就没有备选，
+				// 表现为秒失败。这里保留已验证地址打头，再补同域名 DoH 候选与优选池，
+				// 让客户端在首个地址被 RST 时能自动换下一个。
+				ips := []string{ip}
+				for _, cand := range append(append([]string{}, dohIPs...), r.pool.Top(6)...) {
+					if len(ips) >= 4 {
+						break
+					}
+					if cand == "" || cand == ip {
+						continue
+					}
+					dup := false
+					for _, e := range ips {
+						if e == cand {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						ips = append(ips, cand)
+					}
+				}
+				r.store(name, ips)
+				return ips, nil
 			}
 		}
-		if ip, ok := r.pool.ScanForSNI(name, dohIPs, 8); ok {
+		// 扫描放在短预算之后：refine 已经给过快验机会，这里只补一轮小规模，
+		// 扫不到就下发候选让分片层竞速，避免首次访问某域名白等 5 秒。
+		if ip, ok := r.pool.ScanForSNI(name, dohIPs, 6); ok {
 			ips := []string{ip}
 			for _, extra := range r.pool.Top(3) {
 				if extra != ip {
@@ -240,6 +334,9 @@ func (r *resolver) store(name string, ips []string) {
 	r.mu.Lock()
 	r.cache[name] = cacheEnt{ips: ips, exp: time.Now().Add(30 * time.Minute)}
 	r.mu.Unlock()
+	if r.disk != nil {
+		r.disk.SetDNS(name, ips, diskTTL)
+	}
 }
 
 // inGoogle 只接受落在 Google 官方段内的地址，污染结果（如 185.45.5.35）会被丢弃。
@@ -264,14 +361,14 @@ func (r *resolver) Node() string {
 
 // dnsSrv 本地 DNS 服务。
 type dnsSrv struct {
-	cfg    *Config
-	set    *gfwlist.GFWList
-	res    *resolver
-	nf     *nf
-	st     *stats
-	logf   func(string, ...any)
-	upIdx  int
-	upMu   sync.Mutex
+	cfg   *Config
+	set   *gfwlist.GFWList
+	res   *resolver
+	nf    *nf
+	st    *stats
+	logf  func(string, ...any)
+	upIdx int
+	upMu  sync.Mutex
 }
 
 func newDNSSrv(cfg *Config, res *resolver, nf *nf, st *stats, logf func(string, ...any)) *dnsSrv {

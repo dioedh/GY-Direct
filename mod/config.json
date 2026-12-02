@@ -1,5 +1,5 @@
 {
-  "version": "0.1.35",
+  "version": "0.5.21",
   "dns_listen": "0.0.0.0:15353",
   "tls_listen": "0.0.0.0:18081",
   "control_path": "/data/adb/gsnishaper/run/control.sock",

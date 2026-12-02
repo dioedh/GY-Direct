@@ -11,17 +11,17 @@ import (
 )
 
 type ctlReq struct {
-	Cmd     string      `json:"cmd"`
-	Frag    *FragConfig `json:"frag,omitempty"`
-	QUIC    *bool       `json:"quic,omitempty"`
-	HTTP    *bool       `json:"http,omitempty"`
+	Cmd  string      `json:"cmd"`
+	Frag *FragConfig `json:"frag,omitempty"`
+	QUIC *bool       `json:"quic,omitempty"`
+	HTTP *bool       `json:"http,omitempty"`
 }
 
 type ctlResp struct {
-	OK     bool   `json:"ok"`
-	Error  string `json:"error,omitempty"`
+	OK     bool    `json:"ok"`
+	Error  string  `json:"error,omitempty"`
 	Status *Status `json:"status,omitempty"`
-	Msg    string `json:"msg,omitempty"`
+	Msg    string  `json:"msg,omitempty"`
 }
 
 type ctlServer struct {

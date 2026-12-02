@@ -53,6 +53,10 @@ case "$1" in
   reload)
     exec "$BIN" ctl reload
     ;;
+  cfg)
+    shift
+    exec "$BIN" cfg "$@"
+    ;;
   stop)
     do_stop
     echo '{"ok":true,"msg":"已停止，接管规则已撤销"}'
@@ -71,6 +75,6 @@ case "$1" in
     exec "$BIN" rules down
     ;;
   *)
-    echo "用法: ctl.sh <status|test|start|stop|restart|reload|frag|rulesup|rulesdown|version>"
+    echo "用法: ctl.sh <status|test|start|stop|restart|reload|frag|cfg|rulesup|rulesdown|version>"
     ;;
 esac

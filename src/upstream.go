@@ -38,7 +38,7 @@ func newDialer(cfg UpstreamCfg) *dialer {
 // Dial 按配置走直连或上游；target 形如 1.2.3.4:443。
 func (d *dialer) Dial(ctx context.Context, target string) (net.Conn, error) {
 	if !d.cfg.Enabled || d.cfg.Addr == "" {
-		return markedDialer(time.Duration(d.cfg.Timeout) * time.Millisecond).DialContext(ctx, "tcp", target)
+		return markedDialer(time.Duration(d.cfg.Timeout)*time.Millisecond).DialContext(ctx, "tcp", target)
 	}
 	if d.cfg.Type == "http" {
 		return d.dialHTTP(ctx, target)
@@ -47,7 +47,7 @@ func (d *dialer) Dial(ctx context.Context, target string) (net.Conn, error) {
 }
 
 func (d *dialer) dialSOCKS5(ctx context.Context, target string) (net.Conn, error) {
-	c, err := markedDialer(5 * time.Second).DialContext(ctx, "tcp", d.cfg.Addr)
+	c, err := markedDialer(5*time.Second).DialContext(ctx, "tcp", d.cfg.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("连接出口 %s 失败: %w", d.cfg.Addr, err)
 	}
@@ -150,7 +150,7 @@ func (d *dialer) dialSOCKS5(ctx context.Context, target string) (net.Conn, error
 }
 
 func (d *dialer) dialHTTP(ctx context.Context, target string) (net.Conn, error) {
-	c, err := markedDialer(5 * time.Second).DialContext(ctx, "tcp", d.cfg.Addr)
+	c, err := markedDialer(5*time.Second).DialContext(ctx, "tcp", d.cfg.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("连接出口 %s 失败: %w", d.cfg.Addr, err)
 	}

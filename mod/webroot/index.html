@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>谷歌畅行</title>
+<title>GY Direct</title>
 <style>
   :root{
     --bg:#0e1116; --card:#161b23; --card2:#1c2230; --line:#252d3a;
@@ -53,7 +53,7 @@
 <body>
 <div class="top">
   <div>
-    <div class="title">谷歌畅行</div>
+    <div class="title">GY Direct</div>
     <div class="sub"><span id="dot" class="dot"></span><span id="ver">v-</span> · 仅接管谷歌域名</div>
   </div>
   <div style="text-align:right">
@@ -137,108 +137,210 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const CANDIDATES=['/data/adb/modules/gsnishaper','/data/adb/modules_update/gsnishaper'];
-let MOD=null;
+const VER='v0.5.21';
+const MOD_MAIN='/data/adb/modules/gsnishaper';
+const MOD_UPD='/data/adb/modules_update/gsnishaper';
+let MOD=null, busy=false, diagEl=null;
 
-function hasKSU(){return typeof ksu!=='undefined'&&ksu&&typeof ksu.exec==='function';}
-function exec(cmd){
-  return new Promise(res=>{
-    if(!hasKSU()){res({errno:-1,out:'',err:'请在 KernelSU / APatch 管理器中打开本页面'});return;}
+function diag(msg,level){
+  if(!diagEl){
+    diagEl=document.createElement('div');
+    diagEl.style.cssText='position:sticky;top:0;z-index:999;padding:7px 12px;font-size:12px;line-height:1.5;background:#3a2112;color:#ffb86b;border-bottom:1px solid #5a3a1a;word-break:break-all';
+    document.body.insertBefore(diagEl,document.body.firstChild);
+  }
+  if(!msg){diagEl.style.display='none';diagEl.textContent='';return;}
+  diagEl.style.display='block';
+  diagEl.style.background=(level==='ok')?'#12331a':'#3a2112';
+  diagEl.style.color=(level==='ok')?'#7ee787':'#ffb86b';
+  diagEl.textContent=msg;
+}
+
+// 宿主接口探测：KernelSU / APatch / WebUI 宿主普遍暴露 ksu.exec，
+// 少数实现暴露全局 exec；调用约定有「回调」和「返回 Promise」两种。
+function apiOf(){
+  try{if(typeof ksu!=='undefined'&&ksu&&typeof ksu.exec==='function')return {fn:ksu.exec.bind(ksu),name:'ksu'};}catch(e){}
+  try{if(typeof window.exec==='function')return {fn:window.exec.bind(window),name:'exec'};}catch(e){}
+  try{if(window.ksu&&typeof window.ksu.exec==='function')return {fn:window.ksu.exec.bind(window.ksu),name:'window.ksu'};}catch(e){}
+  return null;
+}
+
+function exec(cmd,timeoutMs){
+  const limit=timeoutMs||15000;
+  return new Promise(resolve=>{
+    const api=apiOf();
+    if(!api){resolve({errno:-1,out:'',err:'未检测到 WebUI 接口'});return;}
+    let done=false,timer=null;
+    const fin=(errno,out,err)=>{
+      if(done)return;
+      done=true;
+      if(timer)clearTimeout(timer);
+      resolve({errno:(errno==null?0:Number(errno)),out:(out==null?'':String(out)),err:(err==null?'':String(err))});
+    };
+    timer=setTimeout(()=>fin(-2,'','执行超时'),limit);
+    const opts={cwd:'/'};
+    const fromObj=r=>{
+      if(!r||typeof r!=='object')return false;
+      const ec=(r.errno!==undefined?r.errno:(r.code!==undefined?r.code:(r.exitCode!==undefined?r.exitCode:0)));
+      const so=(r.stdout!==undefined?r.stdout:(r.out!==undefined?r.out:''));
+      const se=(r.stderr!==undefined?r.stderr:(r.err!==undefined?r.err:''));
+      fin(ec,so,se);
+      return true;
+    };
     try{
-      ksu.exec(cmd, JSON.stringify({cwd:'/'}), (errno,out,err)=>res({errno:errno,out:out||'',err:err||''}));
-    }catch(e){res({errno:-1,out:'',err:String(e)});}
+      const ret=api.fn(cmd,opts,(errno,out,err)=>fin(errno,out,err));
+      if(ret&&typeof ret.then==='function'){
+        ret.then(r=>{if(!fromObj(r)){if(typeof r==='string')fin(0,r,'');else if(typeof r==='number')fin(r,'','');}})
+           .catch(e=>fin(-1,'',String((e&&e.message)||e)));
+      }
+    }catch(e1){
+      try{
+        const ret2=api.fn(cmd,(errno,out,err)=>fin(errno,out,err));
+        if(ret2&&typeof ret2.then==='function'){
+          ret2.then(r=>{if(!fromObj(r)){if(typeof r==='string')fin(0,r,'');}})
+              .catch(e2=>fin(-1,'',String((e2&&e2.message)||e2)));
+        }
+      }catch(e3){fin(-1,'',String((e3&&e3.message)||e3));}
+    }
   });
 }
-function toast(t){const el=document.getElementById('toast');el.textContent=t;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),1800);}
+
+const API='http://127.0.0.1:18082';
+// 模块自带回环接口：Magisk 上没有 KernelSU 后端时，宿主不会注入 ksu，
+// 页面只能靠它读状态、下发动作。返回 null 表示接口不可用，交由 ksu 回退。
+function httpExec(args,timeoutMs){
+  return new Promise(res=>{
+    let ctrl=null,t=null;
+    try{ctrl=new AbortController();}catch(e){}
+    if(ctrl&&timeoutMs)t=setTimeout(()=>{try{ctrl.abort();}catch(e){}},timeoutMs);
+    const opt=ctrl?{signal:ctrl.signal,cache:'no-store'}:{cache:'no-store'};
+    fetch(API+'/api/cmd?c='+encodeURIComponent(args),opt)
+      .then(r=>r.json())
+      .then(j=>{if(t)clearTimeout(t);res({errno:j.errno|0,out:j.out||'',err:j.err||''});})
+      .catch(()=>{if(t)clearTimeout(t);res(null);});
+  });
+}
+
+function toast(t){const el=document.getElementById('toast');if(!el)return;el.textContent=t;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),2200);}
 
 async function resolveMod(){
   if(MOD)return MOD;
-  for(const d of CANDIDATES){
-    const r=await exec(`[ -x ${d}/bin/gsnishaper ] && echo ${d}`);
-    if(r.out.trim()){MOD=r.out.trim();return MOD;}
+  for(const d of [MOD_MAIN,MOD_UPD]){
+    const r=await exec('[ -x '+d+'/bin/gsnishaper ] && echo '+d,8000);
+    const v=(r.out||'').trim().split('\n').filter(Boolean).pop();
+    if(v){MOD=v;return MOD;}
   }
+  const r2=await exec('[ -d '+MOD_MAIN+' ] && echo ok',6000);
+  if((r2.out||'').trim()){MOD=MOD_MAIN;return MOD;}
   return null;
 }
-async function sh(args){
+
+async function sh(args,timeoutMs){
+  const h=await httpExec(args,timeoutMs);
+  if(h)return h;
   const m=await resolveMod();
-  if(!m)return {errno:-1,out:'',err:'模块目录未找到'};
-  return exec(`sh ${m}/bin/ctl.sh ${args} 2>&1`);
+  if(!m)return {errno:-1,out:'',err:'本地接口与 KernelSU 接口都不可用'};
+  return exec('sh '+m+'/bin/ctl.sh '+args+' 2>&1',timeoutMs||20000);
 }
+
 function fmtUp(s){
   s=Math.max(0,Math.floor(s||0));
   const h=Math.floor(s/3600),m=Math.floor(s%3600/60),ss=s%60;
   return h?`${h}h${m}m`:(m?`${m}m${ss}s`:`${ss}s`);
 }
+
 async function refresh(){
-  const r=await sh('status');
-  let d=null;
-  try{d=JSON.parse(r.out.trim().split('\n').pop());}catch(e){}
-  // status 命令输出的是扁平 JSON（不是 {status:{...}}），直接取用。
-  if(!d||d.running===false){
-    paintStopped();
-    document.getElementById('dot').className='dot off';
-    return;
+  if(busy)return;
+  busy=true;
+  try{
+    const r=await sh('status',25000);
+    if(r.errno!==0||!(r.out||'').trim()){
+      diag('读取状态失败：'+((r.err||('errno='+r.errno)))+'　·　模块可能未启动，或宿主未以 root 运行');
+      paintStopped();
+      document.getElementById('dot').className='dot off';
+      return;
+    }
+    let d=null;
+    try{d=JSON.parse((r.out||'').trim().split('\n').pop());}catch(e){}
+    if(!d){
+      diag('状态输出无法解析：'+(r.out||'').slice(0,120));
+      paintStopped();
+      return;
+    }
+    if(d.running===false){
+      diag(''); paintStopped();
+      document.getElementById('dot').className='dot off';
+      return;
+    }
+    diag('');
+    document.getElementById('dot').className='dot on';
+    document.getElementById('ver').textContent='v'+d.version;
+    document.getElementById('uptime').textContent=fmtUp(d.uptime_s);
+    document.getElementById('ipcount').textContent=d.tracked_ip;
+    document.getElementById('dnsg').textContent=d.dns_google;
+    document.getElementById('frag').textContent=d.tls_frag;
+    document.getElementById('fail').textContent=d.tls_fail;
+    document.getElementById('doh').textContent=d.doh_node||'-';
+    document.getElementById('bestip').textContent=d.best_ip||`池内 ${d.pool_size||0} 个`;
+    document.getElementById('lastsni').textContent=d.last_sni||'-';
+    const f=d.fragment||{};
+    if(document.activeElement.id!=='frec')document.getElementById('frec').value=f.records||4;
+    if(document.activeElement.id!=='fiv'){
+      document.getElementById('fiv').value=(f.interval_ms>=0?f.interval_ms:50);
+      document.getElementById('ivval').textContent=(f.interval_ms>=0?f.interval_ms:50)+' ms';
+    }
+    document.getElementById('quic').checked=!!d.quic_block;
+    document.getElementById('http').checked=!!d.http_redirect;
+  }finally{
+    busy=false;
   }
-  const s=d;
-  document.getElementById('dot').className='dot on';
-  document.getElementById('ver').textContent='v'+s.version;
-  document.getElementById('uptime').textContent=fmtUp(s.uptime_s);
-  document.getElementById('ipcount').textContent=s.tracked_ip;
-  document.getElementById('dnsg').textContent=s.dns_google;
-  document.getElementById('frag').textContent=s.tls_frag;
-  document.getElementById('fail').textContent=s.tls_fail;
-  document.getElementById('doh').textContent=s.doh_node||'-';
-  document.getElementById('bestip').textContent=s.best_ip||`池内 ${s.pool_size||0} 个`;
-  document.getElementById('lastsni').textContent=s.last_sni||'-';
-  const f=s.fragment||{};
-  if(document.activeElement.id!=='frec') document.getElementById('frec').value=f.records||4;
-  if(document.activeElement.id!=='fiv'){
-    document.getElementById('fiv').value=f.interval_ms>=0?f.interval_ms:50;
-    document.getElementById('ivval').textContent=(f.interval_ms>=0?f.interval_ms:50)+' ms';
-  }
-  document.getElementById('quic').checked=!!s.quic_block;
-  document.getElementById('http').checked=!!s.http_redirect;
 }
+
 function paintStopped(){
-  document.getElementById('ver').textContent='v0.1.35';
-  ['uptime','doh','bestip','lastsni'].forEach(id=>document.getElementById(id).textContent='-');
-  ['ipcount','dnsg','frag','fail'].forEach(id=>document.getElementById(id).textContent='0');
+  const v=document.getElementById('ver'); if(v)v.textContent=VER;
+  ['uptime','doh','bestip','lastsni'].forEach(id=>{const e=document.getElementById(id);if(e)e.textContent='-';});
+  ['ipcount','dnsg','frag','fail'].forEach(id=>{const e=document.getElementById(id);if(e)e.textContent='0';});
 }
-async function start(){const r=await sh('start');toast(r.out.trim()||'已下发');setTimeout(refresh,2500);}
-async function restart(){const r=await sh('restart');toast(r.out.trim()||'重启中');setTimeout(refresh,4000);}
-async function stop(){await sh('stop');toast('已停止');setTimeout(refresh,1200);}
+
+async function start(){toast('正在启动…');const r=await sh('start',40000);toast(r.errno===0?(r.out.trim()||'已下发'):('失败：'+(r.err||r.errno)));setTimeout(refresh,2500);}
+async function restart(){toast('正在重启…');const r=await sh('restart',40000);toast(r.errno===0?(r.out.trim()||'重启中'):('失败：'+(r.err||r.errno)));setTimeout(refresh,4500);}
+async function stop(){toast('正在停止…');const r=await sh('stop',40000);toast(r.errno===0?'已停止':('失败：'+(r.err||r.errno)));setTimeout(refresh,1500);}
+
 async function saveFrag(){
   const rec=document.getElementById('frec').value;
   const iv=document.getElementById('fiv').value;
-  let r=await sh(`frag ${rec} ${iv}`);
+  toast('正在保存…');
+  let r=await sh('frag '+rec+' '+iv,30000);
+  if(r.errno!==0){toast('失败：'+(r.err||r.errno));return;}
   const q=document.getElementById('quic').checked?'1':'0';
   const h=document.getElementById('http').checked?'1':'0';
-  const m=await resolveMod();
-  await exec(`cd ${m} && ./bin/gsnishaper cfg set quic_block ${q} && ./bin/gsnishaper cfg set http_redirect ${h}`);
-  if(!MOD)return;
-  await exec(`GSNISHAPER_CONFIG=/data/adb/gsnishaper/config.json ${m}/bin/gsnishaper ctl reload`);
+  const r1=await sh('cfg set quic_block '+q,20000);
+  const r2=await sh('cfg set http_redirect '+h,20000);
+  if(r1.errno!==0||r2.errno!==0){toast('失败：'+((r1.err||r2.err)||'配置未写入'));return;}
+  await sh('reload',20000);
   toast('已生效');
   refresh();
 }
+
 async function saveUp(){
   const en=document.getElementById('upen').checked?'1':'0';
   const t=document.getElementById('uptype').value;
-  let a=document.getElementById('upaddr').value.trim()||'127.0.0.1:7890';
-  const m=await resolveMod(); if(!m)return toast('模块目录未找到');
-  const base=`cd ${m} && ./bin/gsnishaper cfg set`;
-  await exec(`${base} upstream.enabled ${en}`);
-  await exec(`${base} upstream.type ${t}`);
-  await exec(`cd ${m} && ./bin/gsnishaper cfg set upstream.addr ${a}`);
+  const a=document.getElementById('upaddr').value.trim()||'127.0.0.1:7890';
+  toast('正在保存…');
+  const r1=await sh('cfg set upstream.enabled '+en,20000);
+  const r2=await sh('cfg set upstream.type '+t,20000);
+  const r3=await sh('cfg set upstream.addr '+a,20000);
+  if(r1.errno!==0||r2.errno!==0||r3.errno!==0){toast('失败：'+((r1.err||r2.err||r3.err)||'配置未写入'));return;}
   toast('已保存，正在重启');
   restart();
 }
+
 async function runTest(){
   const box=document.getElementById('testbox');
   box.innerHTML='<div class="hint">正在检测（约 5-15 秒）…</div>';
-  const r=await sh('test');
+  const r=await sh('test',60000);
   let d=null;
-  try{d=JSON.parse(r.out.trim().split('\n').pop());}catch(e){}
-  if(!d||!d.items){box.innerHTML='<div class="err">检测失败：'+(r.err||r.out||'无输出').slice(0,300)+'</div>';return;}
+  try{d=JSON.parse((r.out||'').trim().split('\n').pop());}catch(e){}
+  if(!d||!d.items){box.innerHTML='<div class="err">检测失败：'+((r.err||r.out||'无输出')).slice(0,300)+'</div>';return;}
   let html='';
   d.items.forEach(i=>{
     const frag=i.frag_ok?`<span class="ok">${i.frag_ms}ms</span>`:`<span class="bad">失败</span>`;
@@ -249,9 +351,33 @@ async function runTest(){
   html+=`<div class="hint" style="margin-top:8px">通过 ${d.pass}/${d.total} · DoH ${d.doh||'-'} · 优选池 ${d.pool}</div>`;
   box.innerHTML=html;
 }
+
 document.getElementById('fiv').addEventListener('input',e=>{document.getElementById('ivval').textContent=e.target.value+' ms';});
-refresh();
-setInterval(refresh,3000);
+
+(async function boot(){
+  const api=apiOf();
+  const probe=await httpExec('status',6000);
+  if(probe){
+    diag('已连接模块本地接口 · 127.0.0.1:18082','ok');
+    setTimeout(()=>diag(''),2600);
+    refresh();
+    setInterval(refresh,3000);
+    return;
+  }
+  if(!api){
+    diag('未检测到 KernelSU / APatch 的 WebUI 接口。请从 KernelSU 管理器、APatch 或支持 WebUI 的宿主打开本页；Magisk 原生不带 WebUI。');
+  }else{
+    const m=await resolveMod();
+    if(!m){
+      diag('接口已就绪（'+api.name+'），但读不到 '+MOD_MAIN+'。通常是宿主没有以 root 执行命令，或模块未安装到正式目录。');
+    }else{
+      diag('接口 '+api.name+' · 模块 '+m,'ok');
+      setTimeout(()=>diag(''),2600);
+    }
+  }
+  refresh();
+  setInterval(refresh,3000);
+})();
 </script>
 </body>
 </html>

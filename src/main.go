@@ -10,11 +10,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
-const binVersion = "0.1.35"
+const binVersion = "0.5.21"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -138,6 +140,7 @@ func runDaemon() {
 	logf := func(f string, a ...any) { log.Printf(f, a...) }
 
 	st := newStats()
+	enableTFO(logf)
 	local := detectLocalDNS()
 	n := newNF(cfg)
 	n.localDNS = local
@@ -151,6 +154,9 @@ func runDaemon() {
 	up := newDialer(cfg.Upstream)
 	pool := newIPPool(cfg, up, logf)
 	res := newResolver(cfg, st, pool, up, logf)
+	// 连接缓存：把上次的解析结果与胜出出口落盘，重启后不用重新冷查 DoH。
+	cc := newConnCache(filepath.Join(filepath.Dir(cfg.StatusPath), "ipcache.json"), logf)
+	res.disk = cc
 	ds := newDNSSrv(cfg, res, n, st, logf)
 	stopDNS, err := ds.start()
 	if err != nil {
@@ -158,6 +164,8 @@ func runDaemon() {
 	}
 
 	rd := newRedir(cfg, st, up, pool, logf)
+	rd.cc = cc
+	rd.cache = cc
 	if err := rd.start(); err != nil {
 		stopDNS()
 		log.Fatalf("TLS 接管端口 %s 无法监听（可能已有实例在跑）: %v", cfg.TLSListen, err)
@@ -175,6 +183,14 @@ func runDaemon() {
 	}
 	d.ctl = ctl
 
+	// 给 WebUI 用的回环接口：Magisk 上没有 KernelSU 后端时页面拿不到 ksu.exec，
+	// 只能靠这个口读取状态与下发动作。
+	if stopAPI, aerr := startWebAPI(logf); aerr == nil {
+		defer stopAPI()
+	} else {
+		logf("WebUI 本地接口启动失败: %v", aerr)
+	}
+
 	// pid 文件
 	_ = os.MkdirAll(filepath.Dir(cfg.ControlPath), 0o755)
 	_ = os.WriteFile(filepath.Join(filepath.Dir(cfg.ControlPath), "gsnishaper.pid"),
@@ -182,16 +198,44 @@ func runDaemon() {
 
 	stopCh := make(chan struct{})
 	go pool.Run(stopCh)
+	go cc.Run(stopCh)
+	// 把磁盘记住的「域名 -> 胜出出口」灌进分池：不灌的话，重启后第一个
+	// 连接的分池是空的，要现场扫一轮才敢用，白白多几百毫秒。
+	for sni, ip := range cc.StrawAll() {
+		pool.AddSNI(sni, ip, 30*time.Millisecond)
+	}
 	// 预热常用谷歌域名：每个域名用自己的 SNI 验一个可用 IP，避免浏览器首屏干等。
+	// 预热：覆盖谷歌与 YouTube 全链路域名，且并发进行。
+	// 串行预热 8 个域名在最坏情况下要几十秒，用户早就在等首屏了。
+	// 预热 + 周期保活：每 8 分钟把这批高频域名过一遍。
+	// 缓存没过期时是纯内存命中，几乎零成本；过期则自动后台刷新，
+	// 保证用户任何时刻点开谷歌/YouTube 都是热的。
 	go func() {
-		for _, d := range []string{"www.google.com", "www.gstatic.com", "www.google.com.hk", "accounts.google.com"} {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			_, _ = res.ResolveA(ctx, d)
-			cancel()
+		warmDomains := []string{
+			"www.google.com", "www.gstatic.com", "www.google.com.hk", "accounts.google.com",
+			"www.youtube.com", "youtubei.googleapis.com", "i.ytimg.com", "www.googlevideo.com",
+			"play.googleapis.com", "www.googleapis.com", "fonts.gstatic.com", "ssl.gstatic.com",
+		}
+		tk := time.NewTicker(5 * time.Minute)
+		defer tk.Stop()
+		for {
+			var wg sync.WaitGroup
+			for _, d := range warmDomains {
+				wg.Add(1)
+				go func(d string) {
+					defer wg.Done()
+					ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+					_, _ = res.ResolveA(ctx, d)
+					cancel()
+				}(d)
+			}
+			wg.Wait()
+			cc.Flush()
+			logf("预热完成，常用域名已就绪")
 			select {
 			case <-stopCh:
 				return
-			default:
+			case <-tk.C:
 			}
 		}
 	}()
@@ -217,13 +261,18 @@ func runDaemon() {
 	<-sig
 
 	close(stopCh)
+	cc.Flush()
 	tk.Stop()
 	logf("正在退出，清理规则")
 	ctl.close()
 	rd.stop()
 	stopDNS()
 	n.Down()
-	_ = atomicWriteJSON(cfg.StatusPath, Status{Version: binVersion, Running: false})
+	// 停止时保留配置快照，只把运行标记置 false：否则 WebUI 与 status 会显示参数全 0，像是配置丢了。
+	final := d.status()
+	final.Running = false
+	final.UptimeSec = 0
+	_ = atomicWriteJSON(cfg.StatusPath, final)
 	logw.Close()
 }
 
@@ -315,4 +364,21 @@ func readStatusFile(path string) (Status, error) {
 		}
 	}
 	return st, err
+}
+
+// enableTFO 打开内核 TCP Fast Open 的客户端位。
+// 内核默认值是 0，此时 dialer 里设的 TCP_FASTOPEN_CONNECT 完全不生效，
+// 每个新连接白白多一个 RTT（到谷歌约 200ms）。模块自启时顺手置 1，
+// 不改其它任何网络参数，重启后由模块自己恢复。
+func enableTFO(logf func(string, ...any)) {
+	const p = "/proc/sys/net/ipv4/tcp_fastopen"
+	b, err := os.ReadFile(p)
+	if err == nil && strings.TrimSpace(string(b)) != "0" {
+		return
+	}
+	if err := os.WriteFile(p, []byte("1\n"), 0o644); err != nil {
+		logf("开启 TCP Fast Open 失败（不影响可用性）: %v", err)
+		return
+	}
+	logf("已开启内核 TCP Fast Open（客户端），新连接省一个 RTT")
 }

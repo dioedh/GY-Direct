@@ -21,11 +21,11 @@ const (
 )
 
 type nf struct {
-	ipt    string
-	dnsPort string
-	tlsPort string
-	httpOn  bool
-	quicOn  bool
+	ipt      string
+	dnsPort  string
+	tlsPort  string
+	httpOn   bool
+	quicOn   bool
 	localDNS string
 
 	mu      sync.Mutex

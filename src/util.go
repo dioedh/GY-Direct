@@ -48,6 +48,10 @@ func markedDialer(timeout time.Duration) *net.Dialer {
 			}
 			var serr error
 			_ = c.Control(func(fd uintptr) {
+				// TCP Fast Open：握手数据随 SYN 一起发出，省掉一个 RTT。
+				// 内核/中间设备不支持时自动回退普通三次握手，没有副作用。
+				_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, 30 /* TCP_FASTOPEN_CONNECT */, 1)
+				_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
 				serr = unix.Bind(int(fd), &unix.SockaddrInet4{Port: port})
 			})
 			if serr != nil && (errors.Is(serr, unix.EADDRINUSE) || errors.Is(serr, unix.EPERM) || errors.Is(serr, unix.EACCES)) {
@@ -163,6 +167,61 @@ func relay(a, b net.Conn) {
 	}
 	a.Close()
 	b.Close()
+}
+
+// relayStats 与 relay 相同，但统计「客户端 -> 上游」方向发了多少字节、
+// 整段会话活了多久。用来判断某个出口是不是「握手能过、随后立刻被重置」
+// 的假活地址：这种地址必须拉黑，否则会被当成可用出口反复复用。
+func relayStats(a, b net.Conn) (up, down int64, alive time.Duration, rst bool) {
+	start := time.Now()
+	var upN, downN int64
+	var rstFlag bool
+	done := make(chan struct{}, 2)
+	cp := func(dst, src net.Conn, cnt *int64, rstFlag *bool) {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := src.Read(buf)
+			if n > 0 {
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					if rstFlag != nil && strings.Contains(werr.Error(), "reset") {
+						*rstFlag = true
+					}
+					break
+				}
+				if cnt != nil {
+					atomic.AddInt64(cnt, int64(n))
+				}
+			}
+			if err != nil {
+				// RST 与正常 FIN 语义不同：FIN 是服务端正常收尾，
+				// RST 是被干扰/中断，是判断「假活出口」最可靠的信号。
+				if rstFlag != nil && strings.Contains(err.Error(), "reset") {
+					*rstFlag = true
+				}
+				break
+			}
+		}
+		if c, ok := dst.(*net.TCPConn); ok {
+			_ = c.CloseWrite()
+		}
+		done <- struct{}{}
+	}
+	go cp(b, a, &upN, nil)
+	go cp(a, b, &downN, &rstFlag)
+	select {
+	case <-done:
+		// 一个方向结束后不要立刻全关：先给另一个方向最多 3 秒自然收尾，
+		// 否则「谁先关谁把对方掐成 use of closed」，真实的 RST 永远采集不到，
+		// 假活出口就识别不出来（曾因此整站 000 却无一条拉黑记录）。
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+	case <-time.After(5 * time.Minute):
+	}
+	a.Close()
+	b.Close()
+	return atomic.LoadInt64(&upN), atomic.LoadInt64(&downN), time.Since(start), rstFlag
 }
 
 // fixedPortDialer 绑定固定本地源端口，用于把非谷歌查询交回本机 AdGuard 时

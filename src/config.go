@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,26 +34,26 @@ type FragConfig struct {
 
 // Config 模块总配置。
 type Config struct {
-	Version      string     `json:"version"`
-	DNSListen    string     `json:"dns_listen"`
-	TLSListen    string     `json:"tls_listen"`
-	ControlPath  string     `json:"control_path"`
-	StatusPath   string     `json:"status_path"`
-	LogPath      string     `json:"log_path"`
-	LogMaxKB     int        `json:"log_max_kb"`
-	LogKeep      int        `json:"log_keep"`
-	UpstreamDNS  []string   `json:"upstream_dns"`
-	DoH          []DoHNode  `json:"doh"`
-	GoogleDomain []string   `json:"google_domains"`
-	GoogleCIDR   []string   `json:"google_cidrs"`
-	IPSeeds      []string   `json:"ip_seeds"`
+	Version      string      `json:"version"`
+	DNSListen    string      `json:"dns_listen"`
+	TLSListen    string      `json:"tls_listen"`
+	ControlPath  string      `json:"control_path"`
+	StatusPath   string      `json:"status_path"`
+	LogPath      string      `json:"log_path"`
+	LogMaxKB     int         `json:"log_max_kb"`
+	LogKeep      int         `json:"log_keep"`
+	UpstreamDNS  []string    `json:"upstream_dns"`
+	DoH          []DoHNode   `json:"doh"`
+	GoogleDomain []string    `json:"google_domains"`
+	GoogleCIDR   []string    `json:"google_cidrs"`
+	IPSeeds      []string    `json:"ip_seeds"`
 	Fragment     FragConfig  `json:"fragment"`
 	Upstream     UpstreamCfg `json:"upstream"`
 	FragAfterUp  bool        `json:"frag_after_upstream"`
-	QUICBlock    bool       `json:"quic_block"`
-	HTTPRedirect bool       `json:"http_redirect"`
-	MaxTrackedIP int        `json:"max_tracked_ip"`
-	TLSProbeAddr string     `json:"-"`
+	QUICBlock    bool        `json:"quic_block"`
+	HTTPRedirect bool        `json:"http_redirect"`
+	MaxTrackedIP int         `json:"max_tracked_ip"`
+	TLSProbeAddr string      `json:"-"`
 }
 
 const configPath = "/data/adb/gsnishaper/config.json"
@@ -68,9 +69,9 @@ func cfgFile() string {
 // defaultConfig 返回出厂配置：只做 Google，其余直连。
 func defaultConfig() *Config {
 	return &Config{
-		Version:     "0.1.35",
-		DNSListen:   "0.0.0.0:15353",
-		TLSListen:   "0.0.0.0:18081",
+		Version:     "0.5.21",
+		DNSListen:   "127.0.0.1:15353",
+		TLSListen:   "127.0.0.1:18081",
 		ControlPath: "/data/adb/gsnishaper/run/control.sock",
 		StatusPath:  "/data/adb/gsnishaper/run/status.json",
 		LogPath:     "/data/adb/gsnishaper/log/gsnishaper.log",
@@ -109,8 +110,8 @@ func defaultConfig() *Config {
 			ModMinorVer: true, OOB: false, OOBEx: false,
 			HeaderSplit: false, AltRecordVer: false,
 		},
-		Upstream:  UpstreamCfg{Enabled: false, Type: "socks5", Addr: "127.0.0.1:7890", Timeout: 8000},
-		FragAfterUp: false,
+		Upstream:     UpstreamCfg{Enabled: false, Type: "socks5", Addr: "127.0.0.1:7890", Timeout: 8000},
+		FragAfterUp:  false,
 		QUICBlock:    true,
 		HTTPRedirect: true,
 		MaxTrackedIP: 384,
@@ -174,6 +175,11 @@ func (c *Config) normalize() {
 	if c.TLSListen == "" {
 		c.TLSListen = d.TLSListen
 	}
+	// 强制回环：iptables REDIRECT 把本机流量送到 127.0.0.1，绑 0.0.0.0 只会
+	// 额外把 15353/18081 暴露给整个局域网（曾被观察到外部地址连进 18081）。
+	// 旧配置里固化的 0.0.0.0 也在这里被就地纠正，不依赖用户手动改。
+	c.DNSListen = loopbackOnly(c.DNSListen, "15353")
+	c.TLSListen = loopbackOnly(c.TLSListen, "18081")
 	if c.ControlPath == "" {
 		c.ControlPath = d.ControlPath
 	}
@@ -243,4 +249,16 @@ func mergeUnique(base, extra []string) []string {
 		}
 	}
 	return out
+}
+
+// loopbackOnly 把监听地址强制收敛到 127.0.0.1，端口保留。
+func loopbackOnly(addr, defPort string) string {
+	if addr == "" {
+		return "127.0.0.1:" + defPort
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return "127.0.0.1:" + defPort
+	}
+	return "127.0.0.1:" + port
 }
