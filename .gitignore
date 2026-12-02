@@ -1,5 +1,5 @@
 # 构建产物
-mod/bin/
+mod/bin/gsnishaper
 *.zip
 *.apk
 
