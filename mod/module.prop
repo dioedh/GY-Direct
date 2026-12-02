@@ -1,0 +1,6 @@
+id=gsnishaper
+name=谷歌畅行
+version=v0.1.35
+versionCode=36
+author=Delete&
+description=谷歌畅行：接管谷歌与 YouTube 域名（本地 TLS 分片 + 加密 DNS + IP 优选），不做全局代理、不建 TUN、不改路由，其余流量全部直连。
