@@ -1,4 +1,5 @@
 # 构建产物（源码可复现，二进制不入库）
+mod/bin/gdirect
 mod/bin/gsnishaper
 *.zip
 *.apk

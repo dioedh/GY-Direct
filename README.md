@@ -1,83 +1,163 @@
-# GY Direct / gsnishaper
+# Google Accelerator
 
-面向 Root（Magisk / KernelSU）的**谷歌与 YouTube 定向加速**模块。
+谷歌系流量定向加速 Root 模块（Magisk / KernelSU）。
 
-只接管谷歌与 YouTube 相关域名和网段，其余流量一律直连；**不建立 TUN、不改路由表、不做全局代理**。
+只接管谷歌，不动别家：不建 TUN、不改路由、不做全局代理，其余流量全部直连。
 
-当前版本：**v0.5.21**（versionCode 62）｜模块 id：`gsnishaper`｜作者：Delete&
+当前版本：**v1.2.2**（versionCode 122）｜模块 id：`googledirect`｜作者：Delete&
 
-## 它解决什么
+---
 
-在部分网络环境下，谷歌与 YouTube 的 SNI 会被识别并阻断，表现为「能解析、连不上」或「握手成功但数据被重置」。本模块只做两件事：
+## 一句话说明
 
-1. 让这两个目标的域名解析到**本机实测可用**的出口；
-2. 让 443 握手走分片发送，绕开基于 SNI 的识别。
+在手机上把谷歌系域名的 DNS 与 TLS 连接收进本地处理，用**加密 DNS**拿到可用地址、用**TLS 分片**绕过 SNI 阻断、用**自适应出口池**挑最快的线路，全程不碰其它应用的流量。
 
-其余应用、其余网站、其余端口完全不受影响。
+---
 
-## 工作方式
+## 特性
 
-- **DNS 层**：接管本机 53 端口，谷歌/YouTube 域名走 DoH 解析并对结果做本机实测优选；非谷歌查询原样回交系统 DNS。
-- **连接层**：被接管目标的 443 由本地透明代理接收，ClientHello 按 snishaper-core 的分片算法拆分发送。
-- **选路**：对多个候选出口并行完成「TCP 连接 + 分片握手 + 首字节响应」，取最先真正成功的一条；全败自动切换下一组分片策略，并按域名记住成功的策略。
-- **自维护**：定时校验 `OUTPUT` 跳转是否仍在首位、`route_localnet` 是否被系统重置，异常即修；内核 `tcp_fastopen` 未开启时自动置 1。
+- **只接管谷歌**：24 条 IPv4 网段，加上 DNS 下发过的地址做精确接管；YouTube、OpenAI 等其它域名一律不参与
+- **本地 TLS 分片透传**：ClientHello 按 2 / 4 / 8 段错位发送，段间隔 20–50 ms，多种组合并发竞速，同一 IP 不重复用同一策略
+- **加密 DNS（DoH）**：53 端口在本地被接管，谷歌域走 DoH 直连，非谷歌域双节点并行取最快
+- **出口池自适应**：按握手 RTT 升序排序，假活出口（只回 ServerHello、不给数据）立刻摘池并进入冷却期
+- **自动自愈**：接管跳转被其它模块挤掉只补一条、规则链残缺才全量重建（2 秒巡检）；`route_localnet` 被重置自动恢复
+- **内核调优**：启动切换 BBR、放大 TCP 收发缓冲到 4 MB，退出时逐项还原
+- **不建 TUN、不改路由、默认不带 WebUI**
 
-## 关键质量机制（v0.5.16 – v0.5.21）
+---
 
-这部分是本项目与「只管握手成功就算可用」的常见实现最大的区别：
+## 支持范围
 
-- **真实往返判据**：出口验证不止于 TLS 握手，必须完成一次真实 `GET /generate_204` 并拿到 `204` 才算可用。大量出口「握手能过、真实请求被丢弃」，只验握手会把它们灌进优选池，表现为整站连续失败。
-- **假活黑名单 + 摘池**：会话结束后按上行/下行字节、存活时长与 RST 语义判定假活出口，拉黑 10 分钟并同时从所有分池移除，避免它靠历史记录反复回到候选里。
-- **RST 采集**：一端结束后不立刻掐断另一端，先给对端自然收尾的时间窗口，否则真实的 RST 永远被记成 `use of closed`，假活识别完全失效。
-- **不做「记忆出口单发」**：曾实测该策略会把一个质量不足的出口锁成唯一选择，一旦它半死就是整站 0 成功，已彻底移除。
-- **监听收敛回环**：DNS（15353）、TLS（18081）、WebUI（18082）全部只绑 `127.0.0.1`。这些端口仅供本机 iptables 重定向与页面访问，不需要对局域网暴露；旧配置里固化的 `0.0.0.0` 会在加载时被自动纠正。
+接管域名（DNS 层直接应答 / 转发）包括：
 
-## 实测结果（v0.5.21，重启后回归）
+```
+google.com  google.com.hk  googleapis.com  gstatic.com  googleusercontent.com
+googlevideo.com  gvt1.com  gvt2.com  ggpht.com  google-analytics.com
+googletagmanager.com  googleadservices.com  googlesyndication.com
+googlemail.com  gmail.com  withgoogle.com  recaptcha.net  blogspot.com  blogger.com
+```
 
-| 目标 | 成功率 |
+IPv4 网段 24 条，覆盖 `142.250.0.0/15`、`172.217.0.0/16`、`142.251.0.0/16`、`216.58.0.0/16`、`64.233.160.0/19`、`74.125.0.0/16`、`108.177.0.0/17`、`173.194.0.0/16`、`209.85.128.0/17`、`216.239.32.0/19` 等。
+
+---
+
+## 安装
+
+1. 下载 Releases 里的 `Google-Accelerator-vX.Y.Z.zip`
+2. Magisk / KernelSU 管理器里「从本地安装」，或命令行：
+
+```sh
+magisk --install-module /sdcard/Google-Accelerator-vX.Y.Z.zip
+```
+
+3. 重启手机（或重新执行 `service.sh` 热加载）
+
+模块 id 为 `googledirect`，安装位置 `/data/adb/modules/googledirect/`，运行数据在 `/data/adb/googledirect/`。
+
+> 同一台机器上**不要**同时保留旧 id（如 `gsnishaper`）的同源模块，两者监听同一端口会互相抢 `15353`，表现为进程在跑但不通。
+
+---
+
+## 配置
+
+运行配置读取 `/data/adb/googledirect/config.json`：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `version` | `1.2.2` | 当前版本号 |
+| `dns_listen` | `127.0.0.1:15353` | 本地 DNS 监听（UDP + TCP） |
+| `tls_listen` | `127.0.0.1:18081` | 本地 TLS 接管口 |
+| `status_path` | `/data/adb/googledirect/run/status.json` | 运行状态输出 |
+| `log_path` | `.../log/gdirect.log` | 运行日志 |
+| `log_max_kb` | `512` | 单个日志上限，超限截断 |
+| `log_keep` | `2` | 日志保留份数，超出轮转 |
+| `quic_block` | `true` | 拦 UDP 443，逼应用走 TCP，否则分片无从生效 |
+| `http_redirect` | `true` | 80 端口同样接管 |
+| `max_tracked_ip` | `512` | 动态接管地址上限，超出淘汰最旧 |
+| `doh` | 见文件 | DoH 节点列表（IP + SNI） |
+
+改完重启模块生效。
+
+---
+
+## 工作原理
+
+```
+应用 → [iptables nat: GSNI_NAT] → 本地 15353(DNS) / 18081(TLS)
+                                        │
+                    ┌───────────────────┴───────────────────┐
+                    │                                       │
+              DoH 解析谷歌域                        TLS 分片透传
+           （非谷歌域并行双节点）               （出口池 + RTT 排序 + 假活摘除）
+```
+
+规则顺序（`GSNI_NAT` 链内，顺序不可调换）：
+
+1. `udp/tcp 53 → REDIRECT 15353`（必须排在 uid0 豁免之前，否则系统解析器绕过）
+2. `-d 127.0.0.0/8 RETURN`（本地回环放行）
+3. `-m owner --uid-owner 0 RETURN`（守护进程自身出站豁免）
+4. 各谷歌网段 80/443 → `REDIRECT 18081`
+
+**不要用 `SO_MARK` 做自我豁免**：Android 用 fwmark 做选路，自定 mark 会把出口包送进无路由表，表现为 TLS 5 毫秒被 RST。
+
+---
+
+## 端口与路径
+
+| 用途 | 地址 |
 |---|---|
-| google `generate_204` | 15/15 |
-| youtube | 10/10 |
-| i.ytimg | 10/10 |
-| gstatic | 10/10 |
-| mail.google | 10/10 |
-| googlevideo | 10/10 |
+| DNS | `127.0.0.1:15353`（UDP + TCP） |
+| TLS 接管 | `127.0.0.1:18081` |
+| 状态 API | `127.0.0.1:18082` |
+| 控制 socket | `/data/adb/googledirect/run/control.sock` |
+| 运行状态 | `/data/adb/googledirect/run/status.json` |
+| 运行日志 | `/data/adb/googledirect/log/gdirect.log` |
 
-稳定后单次连接总耗时约 **0.50–0.65s**，`tls_fail=0`、`dns_fail=0`。开机首次请求偏高（需冷路径解析），之后即回落。
+---
 
-## 控制与 WebUI
+## 从源码编译
 
-- 控制入口：`127.0.0.1:18082`，路由 `/api/status`、`/api/cmd?c=<cmd>`，根路径 `/` 直接返回模块页面。
-- 命令白名单：`start | stop | restart | reload | status | test | version`、`frag a b`、`cfg set k v`；其余一律拒绝。
-- 页面也可在手机浏览器打开 `http://127.0.0.1:18082/`。
-- 已知边界：执行「停止」后守护进程退出，`18082` 随之消失，此时页面无法自行拉起，需命令行启动或重启手机。
-
-## 目录
-
-```
-src/                        守护进程源码（Go），不含二进制
-third_party/snishaper-core/ TLS 分片核心库（AGPL-3.0，上游 SnishaperTeam/snishaper-core）
-mod/                        模块打包内容（脚本、WebUI、module.prop）
-```
-
-`mod/bin/gsnishaper` 为编译产物，不入库。
-
-## 构建
+依赖 Go 1.27+，交叉编译到 Android arm64：
 
 ```sh
 cd src
-GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-  go build -trimpath -ldflags "-s -w" -o ../mod/bin/gsnishaper .
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
+  go build -trimpath -ldflags "-s -w" -o ../mod/bin/gdirect .
 ```
 
-`mod/` 目录按 ZIP（中文名置 UTF-8 标志位）打包即为可刷入的模块包。
+依赖 `snishaper-core` 已随仓库放在 `third_party/`，`go.mod` 用 `replace` 指向本地路径，无需联网拉取。
 
-## 版本规则
+打包：
 
-三段式，每段一位数字，满 9 进位；修缺陷升 patch 位。
+```sh
+cd mod && zip -r ../Google-Accelerator-v1.2.2.zip . -x '*.DS_Store'
+```
+
+---
+
+## 排障
+
+| 现象 | 检查 |
+|---|---|
+| 全部超时，`ping` 通但 443 不通 | 线路侧封锁 443，非模块问题；模块日志会显示所有出口 `dial i/o timeout` |
+| 进程在跑但完全不通 | 端口被占用：`netstat -lnup \| grep 15353`，确认没有旧 id 模块并存 |
+| 只有个别域名慢 | 大页面受单流带宽限制，属链路问题 |
+| 规则链只剩 4 条 | 老版本缺陷（重建时登记表未重置），v1.2.0 起已修 |
+| 解析失败、一个包都不发 | netd 把 DNS 记成 BROKEN，`svc wifi disable && svc wifi enable` 重连一次即可 |
+
+---
+
+## 版本
+
+- **v1.2.2** 放宽出口判定窗口（首包 2.5 s、续读 700 ms、假活 3 s），适配高 RTT 线路；模块描述改为中文
+- **v1.2.1** 模块描述本地化，使用说明版本同步
+- **v1.2.0** 修复规则链重建时登记表未重置导致链退化成 4 条的缺陷；自愈改为分层（补跳转 / 全量重建）并收紧到 2 秒；iptables 增加 `-w 3` 锁等待
+- **v1.1.9** 出口池按握手 RTT 排序，预热域名扩到 14 个
+- **v1.1.7** 引入 BBR 与 TCP 缓冲放大
+- **v1.1.5–v1.1.6** 修复启动顺序、假活出口、DNS 环回三项根因
+
+---
 
 ## 说明
 
-- 本仓库为**私有自用备份**，不对外分发、不提供下载、不提供代装。
-- 核心库版权归 SnishaperTeam，遵循 AGPL-3.0；本仓库整体按 AGPL-3.0 处理。
-- 作者：Delete&
+模块只做流量路径改写，不代理、不上传、不收集任何数据。所有运行数据都在 `/data/adb/googledirect/` 本地目录，卸载即清除。

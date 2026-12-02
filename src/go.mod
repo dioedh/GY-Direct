@@ -1,4 +1,4 @@
-module gsnishaper
+module gac
 
 go 1.27
 

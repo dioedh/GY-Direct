@@ -1,11 +1,19 @@
 #!/system/bin/sh
-# 卸载：先撤规则再删数据，避免残留劫持导致断网
-MODDIR=${0%/*}
-BIN=$MODDIR/bin/gsnishaper
-DATA=/data/adb/gsnishaper
-[ -x "$BIN" ] && GSNISHAPER_CONFIG=$DATA/config.json "$BIN" rules down >/dev/null 2>&1
-[ -x "$BIN" ] && GSNISHAPER_CONFIG=$DATA/config.json "$BIN" ctl stop >/dev/null 2>&1
-sleep 1
-[ -f "$DATA/run/gsnishaper.pid" ] && kill "$(cat "$DATA/run/gsnishaper.pid" 2>/dev/null)" 2>/dev/null
-pkill -f "gsnishaper run" 2>/dev/null
-rm -rf "$DATA"
+# 卸载清理：停进程、撤 iptables、删数据目录。不留残留。
+
+pkill -f "bin/gdirect run" 2>/dev/null
+pkill -f "googledirect/service.sh" 2>/dev/null
+
+iptables -t nat -D OUTPUT -j GSNI_NAT 2>/dev/null
+iptables -D OUTPUT -j GSNI_QUIC 2>/dev/null
+iptables -t nat -F GSNI_NAT 2>/dev/null
+iptables -t nat -X GSNI_NAT 2>/dev/null
+iptables -F GSNI_QUIC 2>/dev/null
+iptables -X GSNI_QUIC 2>/dev/null
+
+ip6tables -D OUTPUT -j GSNI6_V6 2>/dev/null
+ip6tables -F GSNI6_V6 2>/dev/null
+ip6tables -X GSNI6_V6 2>/dev/null
+
+rm -f /data/adb/service.d/zz-gd-guard.sh
+rm -rf /data/adb/googledirect

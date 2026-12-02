@@ -1,16 +1,14 @@
 {
-  "version": "0.5.21",
-  "dns_listen": "0.0.0.0:15353",
-  "tls_listen": "0.0.0.0:18081",
-  "control_path": "/data/adb/gsnishaper/run/control.sock",
-  "status_path": "/data/adb/gsnishaper/run/status.json",
-  "log_path": "/data/adb/gsnishaper/log/gsnishaper.log",
+  "version": "1.2.2",
+  "dns_listen": "127.0.0.1:15353",
+  "tls_listen": "127.0.0.1:18081",
+  "status_path": "/data/adb/googledirect/run/status.json",
+  "log_path": "/data/adb/googledirect/log/gdirect.log",
   "log_max_kb": 512,
   "log_keep": 2,
-  "upstream_dns": [
-    "223.5.5.5:53",
-    "119.29.29.29:53"
-  ],
+  "quic_block": true,
+  "http_redirect": true,
+  "max_tracked_ip": 512,
   "doh": [
     {
       "name": "alidns",
@@ -25,109 +23,35 @@
       "sni": "doh.pub"
     },
     {
-      "name": "cloudflare-cdn",
+      "name": "iij",
+      "url": "https://public.dns.iij.jp/dns-query",
+      "ip": "103.2.57.5",
+      "sni": "iij.jp"
+    },
+    {
+      "name": "cf",
       "url": "https://cloudflare-dns.com/dns-query",
       "ip": "104.16.248.249",
       "sni": "cloudflare-dns.com"
-    },
-    {
-      "name": "cloudflare-cdn2",
-      "url": "https://cloudflare-dns.com/dns-query",
-      "ip": "104.16.249.249",
-      "sni": "cloudflare-dns.com"
-    },
-    {
-      "name": "google",
-      "url": "https://dns.google/dns-query",
-      "ip": "8.8.8.8",
-      "sni": "dns.google"
     }
-  ],
-  "google_domains": [
-    "google.com",
-    "google.com.hk",
-    "google.cn",
-    "gstatic.com",
-    "googleapis.com",
-    "googleusercontent.com",
-    "googlevideo.com",
-    "ytimg.com",
-    "youtube.com",
-    "ggpht.com",
-    "gvt1.com",
-    "gvt2.com",
-    "gvt3.com",
-    "googlesource.com",
-    "chromium.org",
-    "chrome.com",
-    "android.com",
-    "withgoogle.com",
-    "recaptcha.net",
-    "goo.gl",
-    "g.co",
-    "gmail.com",
-    "blogger.com",
-    "blogspot.com",
-    "googleblog.com",
-    "google.dev",
-    "googletagmanager.com",
-    "googletagservices.com"
-  ],
-  "google_cidrs": [
-    "8.8.4.0/24",
-    "8.8.8.0/24",
-    "64.233.160.0/19",
-    "66.102.0.0/20",
-    "66.249.80.0/20",
-    "72.14.192.0/18",
-    "74.125.0.0/16",
-    "108.177.0.0/17",
-    "142.250.0.0/15",
-    "142.251.0.0/16",
-    "172.217.0.0/16",
-    "172.253.0.0/16",
-    "173.194.0.0/16",
-    "192.178.0.0/15",
-    "207.126.144.0/20",
-    "209.85.128.0/17",
-    "216.58.192.0/19",
-    "216.239.32.0/19"
-  ],
-  "ip_seeds": [
-    "173.194.5.179",
-    "142.251.142.66",
-    "74.125.131.180",
-    "192.178.232.134",
-    "172.217.129.168",
-    "142.250.154.195",
-    "172.253.123.128",
-    "192.178.166.207",
-    "172.253.150.128",
-    "142.251.119.114",
-    "172.253.158.188",
-    "172.217.161.76",
-    "74.125.194.129"
   ],
   "fragment": {
     "records": 4,
     "segments": 1,
     "interval_ms": 50,
     "mod_minor_ver": true,
-    "oob": false,
-    "oob_ex": false,
     "header_split": false,
     "alt_record_ver": false
   },
-  "upstream": {
-    "enabled": false,
-    "type": "socks5",
-    "addr": "127.0.0.1:7890",
-    "username": "",
-    "password": "",
-    "timeout_ms": 8000
-  },
-  "frag_after_upstream": false,
-  "quic_block": true,
-  "http_redirect": true,
-  "max_tracked_ip": 384
+  "google_anchors": [
+    "142.251.142.193",
+    "142.251.119.114",
+    "142.251.142.66",
+    "64.233.189.132",
+    "74.125.131.180",
+    "142.250.154.195",
+    "172.253.158.188",
+    "172.217.161.76",
+    "74.125.194.129"
+  ]
 }
