@@ -109,10 +109,7 @@ func (r *resolver) queryDoH(ctx context.Context, name string) []string {
 	}
 	ch := make(chan answer, len(r.cfg.DoH))
 	sent := 0
-	for _, n := range r.cfg.DoH {
-		if n.URL == "" || n.IP == "" {
-			continue
-		}
+	launch := func(n dohNode) {
 		sent++
 		go func(n dohNode) {
 			req, err := http.NewRequestWithContext(ctx, "POST", n.URL, bytes.NewReader(wire))
@@ -151,6 +148,26 @@ func (r *resolver) queryDoH(ctx context.Context, name string) []string {
 		}(n)
 	}
 
+	// 国内节点优先：alidns / dnspod 到本机 20~50 ms，iij / cf 是跨境链路，
+	// 常常要 1.5~2 s。先只问国内，250 ms 内拿不到有效答案再补跨境节点。
+	var fast, rest []dohNode
+	for _, n := range r.cfg.DoH {
+		if n.URL == "" || n.IP == "" {
+			continue
+		}
+		if n.Name == "alidns" || n.Name == "dnspod" {
+			fast = append(fast, n)
+		} else {
+			rest = append(rest, n)
+		}
+	}
+	if len(fast) == 0 {
+		fast, rest = rest, nil
+	}
+	for _, n := range fast {
+		launch(n)
+	}
+
 	// 汇总多个节点的答案，而不是「谁先回用谁」。
 	// 本线路对具体谷歌 IP 的处置是逐条不同的（有的 RST、有的黑洞），
 	// 上游节点各自返回的 A 记录集合也不同，合并后候选面更大，命中可用 IP 的概率更高。
@@ -171,16 +188,37 @@ func (r *resolver) queryDoH(ctx context.Context, name string) []string {
 			}
 		}
 	}
-	timer := time.NewTimer(900 * time.Millisecond)
-	defer timer.Stop()
-	for i := 0; i < sent; i++ {
+	fastWait := time.NewTimer(250 * time.Millisecond)
+	if len(rest) == 0 {
+		fastWait.Stop()
+	}
+	defer fastWait.Stop()
+	hard := time.NewTimer(900 * time.Millisecond)
+	defer hard.Stop()
+
+	recv := 0
+loop:
+	for {
+		if recv >= sent && len(rest) == 0 {
+			break
+		}
 		select {
 		case v := <-ch:
+			recv++
 			merge(v)
-		case <-timer.C:
-			i = sent
+			if len(v.ips) > 0 && len(rest) > 0 {
+				// 国内节点已给出可用答案，不必再等跨境节点。
+				rest = nil
+			}
+		case <-fastWait.C:
+			for _, n := range rest {
+				launch(n)
+			}
+			rest = nil
+		case <-hard.C:
+			break loop
 		case <-ctx.Done():
-			i = sent
+			break loop
 		}
 	}
 	if node != "" {
@@ -254,13 +292,27 @@ func (r *resolver) resolveA(ctx context.Context, name string) ([]string, error) 
 	}
 	now := time.Now()
 	r.mu.Lock()
+	var cached []string
 	if e, ok := r.cache[name]; ok && now.Before(e.exp) {
-		ips := append([]string(nil), e.ips...)
+		cached = append([]string(nil), e.ips...)
+	}
+	r.mu.Unlock()
+	if cached != nil {
+		// 缓存命中也要过一遍健康筛：缓存里的 IP 可能在有效期内死掉，
+		// 原样下发会让客户端为死地址白等。还有活的就只下发活的。
+		if alive := r.keepAlive(cached); len(alive) > 0 {
+			r.st.inc(&r.st.c.DNSCacheHit)
+			return alive, nil
+		}
+		// 整批全坏：不再等 120 秒自然过期，立刻作废并重查换一批。
+		r.mu.Lock()
+		delete(r.cache, name)
 		r.mu.Unlock()
-		r.st.inc(&r.st.c.DNSCacheHit)
-		return ips, nil
+		r.logf("解析缓存内 A 记录全部失效，立即重查轮换: %s", name)
+		now = time.Now()
 	}
 	// 单飞：同一个域名会瞬间来几十条查询，不做合并会把 DoH 与验证打爆。
+	r.mu.Lock()
 	if c, ok := r.inflight[name]; ok {
 		r.mu.Unlock()
 		select {
@@ -276,15 +328,49 @@ func (r *resolver) resolveA(ctx context.Context, name string) ([]string, error) 
 
 	ips, err := r.collect(ctx, name)
 
+	if err == nil && len(ips) > 0 {
+		alive := r.keepAlive(ips)
+		r.mu.Lock()
+		if len(alive) > 0 {
+			// 只缓存活的：下发给客户端的永远是当前可用的那批。
+			r.cache[name] = cacheEntry{ips: alive, exp: now.Add(120 * time.Second)}
+		} else {
+			// 全批都坏：仍要下发（否则客户端拿不到地址，页面直接打不开），
+			// 但只缓存 30 秒，让下一轮查询尽快重新轮换。
+			r.cache[name] = cacheEntry{ips: ips, exp: now.Add(30 * time.Second)}
+		}
+		r.mu.Unlock()
+		if len(alive) > 0 {
+			ips = alive
+		} else {
+			r.logf("新解析结果全部为坏，降级下发并 30 秒重试: %s", name)
+		}
+	}
 	r.mu.Lock()
 	delete(r.inflight, name)
-	if err == nil && len(ips) > 0 {
-		r.cache[name] = cacheEntry{ips: ips, exp: now.Add(5 * time.Minute)}
-	}
 	r.mu.Unlock()
 	c.ips, c.err = ips, err
 	close(c.done)
 	return ips, err
+}
+
+// keepAlive 剔除已被出口池判定为坏的 A 记录。
+//
+// 谷歌一个域名通常返回 2–4 个 A。失效的那几个只要还留在应答里，客户端就会
+// 逐个去连、每个白等一个超时窗口，这是"页面能开但很慢"的主因之一。
+// 上限 4 条，避免应答臃肿。
+func (r *resolver) keepAlive(ips []string) []string {
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if r.st != nil && r.st.pool != nil && r.st.pool.isBad(ip) {
+			continue
+		}
+		out = append(out, ip)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
 }
 
 // collect 候选收集 + 串行验证 + 未验候选补位。
@@ -309,79 +395,51 @@ func (r *resolver) collect(ctx context.Context, name string) ([]string, error) {
 		add(ip)
 	}
 
-	// 并行验证前 6 个候选：不同 IP 是各自独立的 TLS 会话，互不干扰；
-	// 串行验证会把首次解析拖到数秒，首屏全耗在 DNS 上。
-	vctx, vcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer vcancel()
-
-	probeN := len(cands)
-	if probeN > 6 {
-		probeN = 6
+	// 作为「干净上游」的核心约束：DNS 应答只做 DoH 解析 + 网段过滤 + 池排序，
+	// 不发任何 TLS 探测包。探测会占用并发 SYN 配额，踩中线路频次限速后
+	// 反而把紧随其后的真实连接压垮（实测加入探测后网页从 4.6s 恶化到 7.4s）。
+	// 可用性筛选交给 TLS 竞速层，那里本来就是多出口试错。
+	if len(cands) == 0 {
+		r.st.inc(&r.st.c.DNSFail)
+		return nil, errors.New("无候选地址")
 	}
-	okSet := make(map[string]bool, probeN)
-	rttSet := make(map[string]time.Duration, probeN)
-	if probeN > 0 {
-		type vres struct {
-			ip string
-			ok bool
-			d  time.Duration
+	good := make([]string, 0, len(cands))
+	bad := make([]string, 0, len(cands))
+	for _, ip := range cands {
+		if r.st != nil && r.st.pool != nil && r.st.pool.isBad(ip) {
+			bad = append(bad, ip)
+		} else {
+			good = append(good, ip)
 		}
-		ch := make(chan vres, probeN)
-		for _, ip := range cands[:probeN] {
-			go func(ip string) {
-				t0 := time.Now()
-				ok := r.probe(vctx, name, ip)
-				if !ok {
-					ok = r.probeFrag(vctx, name, ip)
+	}
+	out := make([]string, 0, 10)
+	out = append(out, good...)
+	out = append(out, bad...)
+	if len(out) > 10 {
+		out = out[:10]
+	}
+	return out, nil
+}
+
+// probeAsync 后台验证候选，结果写进出口池。不阻塞 DNS 应答。
+func (r *resolver) probeAsync(name string, ips []string) {
+	n := len(ips)
+	if n > 2 {
+		n = 2
+	}
+	for i := 0; i < n; i++ {
+		ip := ips[i]
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			defer cancel()
+			t0 := time.Now()
+			if r.probe(ctx, name, ip) || r.probeFrag(ctx, name, ip) {
+				if r.st != nil && r.st.pool != nil {
+					r.st.pool.mark(ip, time.Since(t0))
 				}
-				ch <- vres{ip: ip, ok: ok, d: time.Since(t0)}
-			}(ip)
-		}
-		for i := 0; i < probeN; i++ {
-			if v := <-ch; v.ok {
-				okSet[v.ip] = true
-				rttSet[v.ip] = v.d
 			}
-		}
+		}()
 	}
-
-	var out []string
-	for _, ip := range cands {
-		if !okSet[ip] {
-			continue
-		}
-		out = append(out, ip)
-		// 已验证可用的地址直接进出口池：首个连接就命中，不必冷启动重试。
-		r.st.pool.mark(ip, rttSet[ip])
-		if len(out) >= 6 {
-			break
-		}
-	}
-
-	// 没来得及验证的候选补在后面：转发层会并行试，多一条路就多一次机会
-	// （本线路可用地址是动态漂移的）。
-	for _, ip := range cands {
-		dup := false
-		for _, v := range out {
-			if v == ip {
-				dup = true
-				break
-			}
-		}
-		if dup {
-			continue
-		}
-		out = append(out, ip)
-		if len(out) >= 10 {
-			break
-		}
-	}
-
-	if len(out) > 0 {
-		return out, nil
-	}
-	r.st.inc(&r.st.c.DNSFail)
-	return nil, errors.New("无候选地址")
 }
 
 func (r *resolver) warm(names []string) {

@@ -25,4 +25,7 @@ rm -rf "$MODPATH/webroot"
 mkdir -p /data/adb/googledirect/run /data/adb/googledirect/log
 chmod 0755 /data/adb/googledirect /data/adb/googledirect/run /data/adb/googledirect/log
 
+# 串联守护：dns-filter(mosdns) 与 gdirect 共存，保证单实例与 53 劫持稳定
+cp -f "$MODPATH/bin/zz-dnsfilter.sh" /data/adb/service.d/zz-dnsfilter.sh
+chmod 0755 /data/adb/service.d/zz-dnsfilter.sh
 ui_print "- 安装完成，重启后自动生效"

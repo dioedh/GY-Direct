@@ -14,6 +14,11 @@ import (
 
 // dial 直连指定地址（tcp4 + TCP_NODELAY）。
 func dial(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	// 兜底补端口。候选地址理论上都是 host:port，但上游只要有一处漏拼，
+	// 这条候选就会以「missing port in address」秒失败，白吃一整轮 700ms。
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		addr = net.JoinHostPort(addr, "443")
+	}
 	d := net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 	c, err := d.DialContext(ctx, "tcp4", addr)
 	if err != nil {
@@ -38,6 +43,35 @@ type session struct {
 
 // relay 双向转发，任一侧结束即半关闭对侧，两侧都结束后关闭。
 func relay(client, upstream net.Conn) session {
+	return relayWith(client, upstream, 0)
+}
+
+// relayEarly 与 relay 相同，但带假活早停：客户端已经发出数据、而入口方向
+// 持续 early 时长一个字节都没回，就判定这条出口「握手通但数据被吞」，
+// 立刻切断两端。浏览器会自己换一条连接重试，而该出口已被标坏，下一次
+// 直接绕开。原来要等客户端自己超时（3 秒以上），用户看到的是长时间转圈。
+func relayEarly(client, upstream net.Conn, early time.Duration) session {
+	return relayWith(client, upstream, early)
+}
+
+// cntReader 让转发方向的字节数实时可读，供早停看门狗判断。
+type cntReader struct {
+	r  io.Reader
+	n  *int64
+	mu *sync.Mutex
+}
+
+func (c cntReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.mu.Lock()
+		*c.n += int64(n)
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func relayWith(client, upstream net.Conn, early time.Duration) session {
 	start := time.Now()
 	var up, down int64
 	var reset bool
@@ -45,19 +79,52 @@ func relay(client, upstream net.Conn) session {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
+	if early > 0 {
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			upSince := time.Time{}
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(200 * time.Millisecond):
+				}
+				mu.Lock()
+				u, d := up, down
+				mu.Unlock()
+				if d > 0 {
+					return // 已经收到下行，这条出口是真的
+				}
+				if u > 0 && upSince.IsZero() {
+					upSince = time.Now()
+				}
+				if !upSince.IsZero() && time.Since(upSince) >= early {
+					_ = client.Close()
+					_ = upstream.Close()
+					return
+				}
+			}
+		}()
+	}
+
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(upstream, client)
+		n, _ := io.Copy(upstream, cntReader{client, &up, &mu})
 		mu.Lock()
-		up = n
+		if up < n {
+			up = n
+		}
 		mu.Unlock()
 		halfClose(upstream)
 	}()
 	go func() {
 		defer wg.Done()
-		n, err := io.Copy(client, upstream)
+		n, err := io.Copy(client, cntReader{upstream, &down, &mu})
 		mu.Lock()
-		down = n
+		if down < n {
+			down = n
+		}
 		bad := err != nil
 		if bad {
 			reset = true

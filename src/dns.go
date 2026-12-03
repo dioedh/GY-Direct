@@ -28,10 +28,24 @@ type dnsServer struct {
 
 	localMu sync.Mutex
 	local   string
+	// 非谷歌域的应答缓存。首屏会并发问几十个不同域名（CDN、统计、应用 API），
+	// 每个都跨境回源一次，累积起来就是「网页打不开」的直接原因。
+	fmu    sync.Mutex
+	fcache map[string]fcEntry
 }
 
+type fcEntry struct {
+	raw []byte
+	exp time.Time
+}
+
+// forwardCacheMax 非谷歌应答缓存的条目上限，超出直接整体清空，
+// 避免长期运行无限增长（内存上限优先于命中率）。
+const forwardCacheMax = 2048
+
 func newDNSServer(cfg *settings, res *resolver, fw *firewall, st *state, logf func(string, ...any)) *dnsServer {
-	return &dnsServer{cfg: cfg, res: res, fw: fw, st: st, logf: logf}
+	return &dnsServer{cfg: cfg, res: res, fw: fw, st: st, logf: logf,
+		fcache: map[string]fcEntry{}}
 }
 
 func (s *dnsServer) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
@@ -88,29 +102,49 @@ func (s *dnsServer) forward(w dns.ResponseWriter, req *dns.Msg) {
 		s.replyFail(w, req)
 		return
 	}
-	// 并行问前两个节点取最快：串行遍历在首个节点超时时要干等 3~4 秒，
-	// 首屏最慢的非谷歌请求就卡在这里。
+	q := req.Question[0]
+	key := fmt.Sprintf("%s|%d", q.Name, q.Qtype)
+
+	// 1) 应答缓存。非谷歌域名重复查询极多，命中即 0 延迟返回。
+	now := time.Now()
+	s.fmu.Lock()
+	if e, ok := s.fcache[key]; ok && now.Before(e.exp) {
+		s.fmu.Unlock()
+		s.st.inc(&s.st.c.DNSCacheHit)
+		var m dns.Msg
+		if m.Unpack(e.raw) == nil {
+			m.Id = req.Id
+			_ = w.WriteMsg(&m)
+			return
+		}
+	} else {
+		s.fmu.Unlock()
+	}
+
+	// 2) 并行问国内两个 DoH 节点取最快。
+	//
+	// 这里刻意不回落到本地 55142（AdGuard）：它的上游查询仍走 53，会被我们的
+	// 劫持再拽回 15353，形成「我→它→我」死循环。DoH 走 443 不经过 53，安全。
+	ch := make(chan *dns.Msg, 4)
+	n := 0
+
 	nodes := s.cfg.DoH
 	if len(nodes) > 2 {
 		nodes = nodes[:2]
 	}
-	if len(nodes) == 0 {
-		s.replyFail(w, req)
-		return
-	}
-	ch := make(chan *dns.Msg, len(nodes))
-	for _, n := range nodes {
-		go func(n dohNode) {
+	for _, nd := range nodes {
+		n++
+		go func(nd dohNode) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
 			defer cancel()
-			hr, e := http.NewRequestWithContext(ctx, "POST", n.URL, bytes.NewReader(raw))
+			hr, e := http.NewRequestWithContext(ctx, "POST", nd.URL, bytes.NewReader(raw))
 			if e != nil {
 				ch <- nil
 				return
 			}
 			hr.Header.Set("Content-Type", "application/dns-message")
 			hr.Header.Set("Accept", "application/dns-message")
-			resp, e := s.res.client(n).Do(hr)
+			resp, e := s.res.client(nd).Do(hr)
 			if e != nil || resp == nil {
 				if resp != nil {
 					_ = resp.Body.Close()
@@ -126,15 +160,50 @@ func (s *dnsServer) forward(w dns.ResponseWriter, req *dns.Msg) {
 				return
 			}
 			ch <- nil
-		}(n)
+		}(nd)
 	}
-	for i := 0; i < len(nodes); i++ {
-		if m := <-ch; m != nil {
-			_ = w.WriteMsg(m)
-			return
+	for i := 0; i < n; i++ {
+		m := <-ch
+		if m == nil {
+			continue
 		}
+		// 只有 NOERROR 或 NXDOMAIN 值得缓存，SERVFAIL 缓存会把瞬时故障放大。
+		if m.Rcode == dns.RcodeSuccess || m.Rcode == dns.RcodeNameError {
+			s.cacheForward(key, m)
+		}
+		m.Id = req.Id
+		_ = w.WriteMsg(m)
+		return
 	}
 	s.replyFail(w, req)
+}
+
+// cacheForward 把应答按最小 TTL 缓存（30~300 秒）。
+func (s *dnsServer) cacheForward(key string, m *dns.Msg) {
+	ttl := 300
+	for _, rr := range m.Answer {
+		if t := int(rr.Header().Ttl); t < ttl {
+			ttl = t
+		}
+	}
+	if ttl < 30 {
+		ttl = 30
+	}
+	if ttl > 300 {
+		ttl = 300
+	}
+	cp := m.Copy()
+	cp.Id = 0
+	raw, err := cp.Pack()
+	if err != nil {
+		return
+	}
+	s.fmu.Lock()
+	if len(s.fcache) >= forwardCacheMax {
+		s.fcache = map[string]fcEntry{}
+	}
+	s.fcache[key] = fcEntry{raw: raw, exp: time.Now().Add(time.Duration(ttl) * time.Second)}
+	s.fmu.Unlock()
 }
 
 func (s *dnsServer) replyFail(w dns.ResponseWriter, req *dns.Msg) {

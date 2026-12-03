@@ -1,6 +1,6 @@
 id=googledirect
 name=Google Accelerator
-version=v1.2.2
-versionCode=122
+version=v1.6.2
+versionCode=162
 author=Delete&
 description=只接管谷歌系流量：本地 TLS 分片透传 + 加密 DNS 解析，自适应出口池与自动自愈；不建 TUN、不改路由，其余流量全部直连。

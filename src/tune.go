@@ -25,27 +25,29 @@ type tuneItem struct {
 // 只有真正写成功的项才会记录旧值，未生效的部分不会影响系统。
 func tuneTCP(logf func(string, ...any)) func() {
 	var saved []tuneItem
-	write := func(path, val string) bool {
+	// 返回 (是否可写, 是否真的改了)。已经是目标值就不打日志，
+	// 否则每次进程重启都会刷 5 行同样的内容，512KB 日志很快被顶掉。
+	write := func(path, val string) (bool, bool) {
 		b, err := os.ReadFile(path)
 		if err != nil {
-			return false
+			return false, false
 		}
 		old := strings.TrimSpace(string(b))
 		if old == val {
-			return true
+			return true, false
 		}
 		if err := os.WriteFile(path, []byte(val+"\n"), 0o644); err != nil {
-			return false
+			return false, false
 		}
 		saved = append(saved, tuneItem{path, old})
-		return true
+		return true, true
 	}
 
 	// BBR 需要内核模块先加载；没有就安静地继续用原算法。
 	_ = exec.Command("modprobe", "tcp_bbr").Run()
 	avail, _ := os.ReadFile("/proc/sys/net/ipv4/tcp_available_congestion_control")
 	if strings.Contains(string(avail), "bbr") {
-		if write("/proc/sys/net/ipv4/tcp_congestion_control", "bbr") {
+		if ok, changed := write("/proc/sys/net/ipv4/tcp_congestion_control", "bbr"); ok && changed {
 			logf("拥塞控制已切换为 bbr")
 		}
 	} else {
@@ -58,7 +60,7 @@ func tuneTCP(logf func(string, ...any)) func() {
 		{"/proc/sys/net/ipv4/tcp_rmem", tuneTCPRmem},
 		{"/proc/sys/net/ipv4/tcp_wmem", tuneTCPWmem},
 	} {
-		if write(it[0], it[1]) {
+		if ok, changed := write(it[0], it[1]); ok && changed {
 			logf("缓冲已放大 %s = %s", it[0], it[1])
 		}
 	}
